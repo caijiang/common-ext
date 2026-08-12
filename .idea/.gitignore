@@ -17,4 +17,6 @@
 /ApifoxUploaderProjectSetting.xml
 /dataSources.xml
 /deployment.xml
-
+/AndroidProjectSystem.xml
+/db-forest-config.xml
+/go.imports.xml
