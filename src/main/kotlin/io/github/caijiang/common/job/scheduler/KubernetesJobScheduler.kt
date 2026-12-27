@@ -26,11 +26,14 @@ class KubernetesJobScheduler(
     private fun createPodTemplateSpec(
         env: String,
         hostname: String,
-        job: SerializableJob,
-        jobLabels: Map<String, String>
+        job: SerializableJob
     ): PodTemplateSpec {
-        val origins = client.pods().inNamespace(env)
-            .withName(hostname).get().spec
+        // 标签和模板使用同一次查询，避免两次读取之间源 Pod 已被替换或删除。
+        val pod = checkNotNull(client.pods().inNamespace(env).withName(hostname).get()) {
+            "未找到源 Pod $env/$hostname"
+        }
+        val origins = checkNotNull(pod.spec) { "源 Pod $env/$hostname 缺少 spec" }
+        val jobLabels = jobLabels(env, hostname, job, pod)
 
         val newSpec = PodSpecBuilder(origins)
             .build()
@@ -90,13 +93,10 @@ class KubernetesJobScheduler(
         )
     }
 
-    private fun jobLabels(env: String, hostname: String, job: SerializableJob): Map<String, String> {
+    private fun jobLabels(env: String, hostname: String, job: SerializableJob, pod: Pod): Map<String, String> {
         // 获取部署物 deployment-kind, deployment-id
         val deploymentLabels = try {
-            val a = client.pods().inNamespace(env)
-                .withName(hostname)
-                .get()
-            val root = KubernetesUtils.topOwner(a, client)
+            val root = KubernetesUtils.topOwner(pod, client)
             mapOf(
                 "job.common-ext.caijiang.github.io/deployment-kind" to root.kind,
                 "job.common-ext.caijiang.github.io/deployment-id" to root.metadata.name
@@ -113,16 +113,16 @@ class KubernetesJobScheduler(
     }
 
     override fun submitTemporaryJob(env: String, hostname: String, job: TemporaryJob) {
-        val jobLabels = jobLabels(env, hostname, job)
+        val template = createPodTemplateSpec(env, hostname, job)
         val k8sJob = JobBuilder()
             .withNewMetadata()
             .withNamespace(env)
             .withGenerateName("ce-temp-job-${job.type}-")
-            .withLabels<String, String>(jobLabels)
+            .withLabels<String, String>(template.metadata.labels)
             .endMetadata()
             .withNewSpec()
             .withTtlSecondsAfterFinished(1.days.inWholeSeconds.toInt())
-            .withTemplate(createPodTemplateSpec(env, hostname, job, jobLabels))
+            .withTemplate(template)
             .endSpec()
             .build()
 
@@ -140,13 +140,13 @@ class KubernetesJobScheduler(
         job: PersistentJob,
         timezone: TimeZone
     ) {
-        val jobLabels = jobLabels(env, hostname, job)
+        val template = createPodTemplateSpec(env, hostname, job)
 
         val k8sJob = CronJobBuilder()
             .withNewMetadata()
             .withNamespace(env)
             .withName("ce-job-" + job.name)
-            .withLabels<String, String>(jobLabels)
+            .withLabels<String, String>(template.metadata.labels)
             .endMetadata()
             .withNewSpec()
             // "Forbid"：禁止并发运行，如果上一次运行尚未完成则跳过下一次运行；
@@ -155,7 +155,7 @@ class KubernetesJobScheduler(
             .withTimeZone(timezone.toZoneId().id)
             .withNewJobTemplate()
             .withNewSpec()
-            .withTemplate(createPodTemplateSpec(env, hostname, job, jobLabels))
+            .withTemplate(template)
             .endSpec()
             .endJobTemplate()
             .endSpec()
